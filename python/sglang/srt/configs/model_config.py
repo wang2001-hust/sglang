@@ -1238,6 +1238,14 @@ class ModelConfig:
         ]:
             self.hf_config.architectures[0] = "DeepseekV3ForCausalLMNextN"
 
+        if is_draft_model and self.hf_config.architectures[0] == "TeleChatV4ForCausalLM":
+            if self.hf_config.num_nextn_predict_layers != 1:
+                raise ValueError("TeleChat draft requires exactly one NextN layer")
+            if not self.hf_config.mtp_enable_hyper_connections:
+                self.hf_config.hc_mult = 1
+            self.hf_config.architectures[0] = "TeleChatV4ForCausalLMNextN"
+            self.hf_config.num_hash_layers = 0
+
         # Xing4_0 bundles a DeepSeek-V3-compatible MTP head (layer index ==
         # num_hidden_layers); reuse DeepseekV3ForCausalLMNextN as the draft arch.
         if is_draft_model and self.hf_config.architectures[0] == "Xing4_0ForCausalLM":
@@ -1643,12 +1651,23 @@ class ModelConfig:
             or "Eagle3DeepseekV2ForCausalLM" in self.hf_config.architectures
             or "GigaChat35ForCausalLM" in self.hf_config.architectures
             or "GigaChat35ForCausalLMNextN" in self.hf_config.architectures
+            or "TeleChatV4ForCausalLM" in self.hf_config.architectures
+            or "TeleChatV4ForCausalLMNextN" in self.hf_config.architectures
             or "Xing4_0ForCausalLM" in self.hf_config.architectures
             or "GigaChat4ForCausalLM" in self.hf_config.architectures
             or "GigaChat4ForCausalLMNextN" in self.hf_config.architectures
         ):
             self.head_dim = 256
             self.attention_arch = AttentionArch.MLA
+            if (
+                getattr(self.hf_text_config, "model_type", None) == "telechat_v4"
+                and self.hf_text_config.kv_lora_rank == 256
+                and is_npu()
+            ):
+                # Ascend FIA with separate RoPE only accepts rank 128 or 512.
+                # The loader expands the projections once, before KV allocation.
+                self.hf_text_config.telechat_checkpoint_kv_rank = 256
+                self.hf_text_config.kv_lora_rank = 512
             self.kv_lora_rank = self.hf_text_config.kv_lora_rank
             self.qk_nope_head_dim = self.hf_text_config.qk_nope_head_dim
             self.qk_rope_head_dim = self.hf_text_config.qk_rope_head_dim

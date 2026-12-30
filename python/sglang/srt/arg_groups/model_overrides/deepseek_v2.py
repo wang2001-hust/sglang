@@ -74,6 +74,7 @@ def _reject_unsupported_hyv4_flash(cfg: Any) -> None:
     "LongcatFlashForCausalLM",
     "LongcatFlashForCausalLMNextN",
     "Dots3NoteForCausalLM",
+    "TeleChatV4ForCausalLM",
     "Xing4_0ForCausalLM",
     "KimiK31ForConditionalGeneration",
     "GigaChat4ForCausalLM",

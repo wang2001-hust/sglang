@@ -938,6 +938,7 @@ _DEEPSEEK_FAMILY_ARCHS = frozenset(
         "LongcatFlashForCausalLM",
         "LongcatFlashForCausalLMNextN",
         "Dots3NoteForCausalLM",
+        "TeleChatV4ForCausalLM",
         "Xing4_0ForCausalLM",
         "KimiK31ForConditionalGeneration",
         "GigaChat4ForCausalLM",
@@ -1137,6 +1138,7 @@ _FLASHINFER_ALLREDUCE_FUSION_ARCHS = frozenset(
         "NemotronHPuzzleForCausalLM",
         "NemotronH_Nano_Omni_Reasoning_V3",
         "NemotronH_Omni_Reasoning_V3",
+        "TeleChatV4ForCausalLM",
         "Xing4_0ForCausalLM",
     }
 )
@@ -1248,6 +1250,7 @@ def _deterministic_is_deepseek_model(view: Any) -> bool:
             "PixtralForConditionalGeneration",
             "GlmMoeDsaForCausalLM",
             "Glm4MoeLiteForCausalLM",
+            "TeleChatV4ForCausalLM",
             "Xing4_0ForCausalLM",
         ]
     except Exception:

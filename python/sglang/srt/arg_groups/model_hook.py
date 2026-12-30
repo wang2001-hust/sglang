@@ -295,6 +295,7 @@ def handle_model_specific_adjustments(server_args: Any):
         "HYV4FlashForConditionalGeneration",
         "LongcatFlashForCausalLM",
         "Dots3NoteForCausalLM",
+        "TeleChatV4ForCausalLM",
         "Xing4_0ForCausalLM",
         "KimiK31ForConditionalGeneration",
         "GigaChat4ForCausalLM",

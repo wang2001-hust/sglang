@@ -45,13 +45,12 @@ class NPUSwigluWithLimit(BaseActivation):
         return (F.silu(gate) * up).to(hidden_states.dtype), None
 
 
-def _clipped_swiglu_quant(
+def _zero_group_padding(
     hidden_states: torch.Tensor,
-    limit: float,
-    group_list: Optional[torch.Tensor] = None,
-    group_list_type: int = 1,
-):
-    """A3 DSV4 W8A8: clip before SiLU, then quantize each row for GMM2."""
+    group_list: Optional[torch.Tensor],
+    group_list_type: int,
+) -> torch.Tensor:
+    """Mask uninitialized GMM1 rows before activation and optional requantization."""
     if group_list is not None:
         if group_list_type not in (0, 1):
             raise ValueError("group_list_type must be cumulative (0) or counts (1)")
@@ -65,15 +64,28 @@ def _clipped_swiglu_quant(
         else:
             rows = torch.arange(hidden_states.shape[0], device=hidden_states.device)
             valid = rows < counts.sum()
-        # Grouped matmul does not initialize unused capacity. Mask before SiLU
-        # and reduction, so stale NaNs cannot leak into graph-padded outputs.
         hidden_states = hidden_states.masked_fill(~valid.unsqueeze(-1), 0)
-    gate, up = hidden_states.float().chunk(2, dim=-1)
-    values = F.silu(gate.clamp(max=limit)) * up.clamp(min=-limit, max=limit)
+    return hidden_states
+
+
+def _requantize_int8(values: torch.Tensor):
     scale = (values.abs().amax(-1) / 127.0).clamp_min(1e-30)
     # Same nearest-integer convention as the existing DeepEP swiglu_quant.
     quantized = torch.floor(values / scale.unsqueeze(-1) + 0.5).clamp(-128, 127)
     return quantized.to(torch.int8), scale
+
+
+def _clipped_swiglu_quant(
+    hidden_states: torch.Tensor,
+    limit: float,
+    group_list: Optional[torch.Tensor] = None,
+    group_list_type: int = 1,
+):
+    """A3 DSV4 W8A8: clip before SiLU, then quantize each row for GMM2."""
+    hidden_states = _zero_group_padding(hidden_states, group_list, group_list_type)
+    gate, up = hidden_states.float().chunk(2, dim=-1)
+    values = F.silu(gate.clamp(max=limit)) * up.clamp(min=-limit, max=limit)
+    return _requantize_int8(values)
 
 
 class NPUSwigluQuant(BaseActivation):
@@ -184,6 +196,45 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         if self.need_quant:
             return hidden_states, per_token_scale
         return hidden_states, None
+
+
+class NPUSituGLU(BaseActivation):
+    """Use the same SiTU-GLU as the dense/shared FFN on grouped expert rows."""
+
+    def __init__(
+        self,
+        *,
+        beta: float,
+        linear_beta: float,
+        use_fused: bool,
+        need_quant: bool,
+        padded: bool,
+    ):
+        self.beta = beta
+        self.linear_beta = linear_beta
+        self.use_fused = use_fused
+        self.need_quant = need_quant
+        self.padded = padded
+
+    def _apply_activation(
+        self,
+        hidden_states: torch.Tensor,
+        group_list: Optional[torch.Tensor] = None,
+        group_list_type: int = 1,
+    ):
+        from sglang.srt.layers.telechat_situ import situ_glu
+
+        # Standard routing already produces exactly T * top_k valid rows.
+        if self.padded:
+            if group_list is None:
+                raise ValueError("Padded SiTU-GLU requires expert group metadata")
+            hidden_states = _zero_group_padding(
+                hidden_states, group_list, group_list_type
+            )
+        out = situ_glu(hidden_states, self.beta, self.linear_beta, self.use_fused)
+        if self.need_quant:
+            return _requantize_int8(out.float())
+        return out, None
 
 
 class NPUSitu(BaseActivation):

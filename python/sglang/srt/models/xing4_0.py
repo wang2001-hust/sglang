@@ -248,6 +248,8 @@ class Xing4_0DecoderLayer(nn.Module):
         moe_quant_config_override: QuantizationConfig | None = None,
         prefix: str = "",
         alt_stream: torch.cuda.Stream | None = None,
+        is_nextn: bool = False,
+        skip_rope: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -290,6 +292,8 @@ class Xing4_0DecoderLayer(nn.Module):
             reduce_results=False,
             prefix=add_prefix("self_attn", prefix),
             alt_stream=alt_stream,
+            is_nextn=is_nextn,
+            skip_rope=skip_rope,
         )
 
         moe_layer_freq = config.moe_layer_freq
@@ -305,6 +309,7 @@ class Xing4_0DecoderLayer(nn.Module):
                 prefix=add_prefix("mlp", prefix),
                 alt_stream=alt_stream,
                 is_deepseek_v4=False,
+                is_nextn=is_nextn,
                 reduce_results=False,
             )
         else:
@@ -317,6 +322,8 @@ class Xing4_0DecoderLayer(nn.Module):
                 parallel_group="replicated" if is_dense_ffn_fully_dp() else "tp",
                 reduce_results=False,
                 allow_fused_down=False,
+                situ=deepseek_v2.SiTUGLU.from_config(config),
+                swiglu_limit=getattr(config, "swiglu_limit", None),
             )
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -329,17 +336,7 @@ class Xing4_0DecoderLayer(nn.Module):
         self.enable_mhc = self.n > 1
         mhc = None
         if self.enable_mhc:
-            self.attn_hc = mHCModule(config)
-            self.ffn_hc = mHCModule(config)
-            mhc = MHCState(
-                hc_mult=self.n,
-                hc_attn_pre=self.attn_hc.hc_pre,
-                hc_ffn_pre=self.ffn_hc.hc_pre,
-                hc_post=self.attn_hc.hc_post,
-                # The last layer's write-back also contracts the n streams
-                # into the hidden states the layer stack hands on.
-                is_last_layer=layer_id == config.num_hidden_layers - 1,
-            ).residual_ops()
+            mhc = self._make_mhc(config, layer_id)
 
         self.is_layer_sparse = self._is_layer_sparse(layer_id)
 
@@ -356,6 +353,19 @@ class Xing4_0DecoderLayer(nn.Module):
             ),
         )
 
+    def _make_mhc(self, config, layer_id):
+        self.attn_hc = mHCModule(config)
+        self.ffn_hc = mHCModule(config)
+        return MHCState(
+            hc_mult=self.n,
+            hc_attn_pre=self.attn_hc.hc_pre,
+            hc_ffn_pre=self.ffn_hc.hc_pre,
+            hc_post=self.attn_hc.hc_post,
+            # The last layer's write-back also contracts the n streams
+            # into the hidden states the layer stack hands on.
+            is_last_layer=layer_id == config.num_hidden_layers - 1,
+        ).residual_ops()
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -367,6 +377,7 @@ class Xing4_0DecoderLayer(nn.Module):
         prev_topk_indices: torch.Tensor | None = None,
         captured_last_layer_outputs: list[torch.Tensor] | None = None,
         next_full_attention_layer_id: int | None = None,
+        input_ids_global: torch.Tensor | None = None,
     ) -> torch.Tensor:
         hidden_states_orig = residual_access.buffer(hidden_states)
         hidden_states = self.attn_boundary.prepare(
@@ -426,11 +437,19 @@ class Xing4_0DecoderLayer(nn.Module):
             _mlp_ctx = nullcontext()
 
         with self.ffn_boundary.exit(forward_batch) as ffn_exit, _mlp_ctx:
-            hidden_states = self.mlp(
-                hidden_states,
-                forward_batch,
-                gemm_output_zero_allocator,
-            )
+            if getattr(self.mlp, "is_hash", False):
+                hidden_states = self.mlp(
+                    hidden_states,
+                    forward_batch,
+                    gemm_output_zero_allocator,
+                    input_ids_global=input_ids_global,
+                )
+            else:
+                hidden_states = self.mlp(
+                    hidden_states,
+                    forward_batch,
+                    gemm_output_zero_allocator,
+                )
         hidden_states = ffn_exit.finish(hidden_states)
 
         mlp_output = residual_access.buffer(hidden_states)
@@ -542,6 +561,8 @@ class Xing4_0DecoderLayer(nn.Module):
 
 
 class Xing4_0Model(nn.Module):
+    decoder_layer_cls = Xing4_0DecoderLayer
+
     def __init__(
         self,
         config: Xing4_0Config,
@@ -565,7 +586,7 @@ class Xing4_0Model(nn.Module):
 
         self.layers, self.start_layer, self.end_layer = make_layers(
             config.num_hidden_layers,
-            lambda idx, prefix: Xing4_0DecoderLayer(
+            lambda idx, prefix: self.decoder_layer_cls(
                 config,
                 layer_id=idx,
                 quant_config=quant_config,
@@ -574,13 +595,21 @@ class Xing4_0Model(nn.Module):
             pp_rank=self.pp_group.rank_in_group,
             pp_size=self.pp_group.world_size,
             prefix=add_prefix("layers", prefix),
-            stage_facts=lambda idx: Xing4_0DecoderLayer.stage_facts(config, idx),
+            stage_facts=lambda idx: self.decoder_layer_cls.stage_facts(config, idx),
         )
 
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
+
+    def _hash_input_ids(self, input_ids, forward_batch):
+        return None
+
+    def _final_norm(self, hidden_states, forward_batch):
+        if forward_batch.forward_mode.is_idle():
+            return hidden_states
+        return residual_batch.final_norm(hidden_states, forward_batch, self.norm)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -624,6 +653,7 @@ class Xing4_0Model(nn.Module):
             device=device,
         )
 
+        input_ids_global = self._hash_input_ids(input_ids, forward_batch)
         topk_indices = None
         for layer in self.layers:
             if isinstance(layer, PPMissingLayer):
@@ -634,23 +664,18 @@ class Xing4_0Model(nn.Module):
                 forward_batch=forward_batch,
                 zero_allocator=zero_allocator,
                 prev_topk_indices=topk_indices,
+                input_ids_global=input_ids_global,
             )
 
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
 
-        # The last layer's mHC write-back contracted the n streams back into
-        # plain hidden states (see MHCState(is_last_layer=...)).
         hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
-
-        if not forward_batch.forward_mode.is_idle():
-            hidden_states = residual_batch.final_norm(
-                hidden_states, forward_batch, self.norm
-            )
-        return hidden_states
+        return self._final_norm(hidden_states, forward_batch)
 
 
 class Xing4_0ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
+    model_cls = Xing4_0Model
     packed_modules_mapping = {
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
@@ -683,7 +708,7 @@ class Xing4_0ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         self.num_fused_shared_experts = 0
         self.use_dsa = is_deepseek_dsa(config)
 
-        self.model = Xing4_0Model(
+        self.model = self.model_cls(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
 

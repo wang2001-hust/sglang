@@ -61,6 +61,8 @@ _is_npu = is_npu()
 
 
 class DeepseekModelNextN(nn.Module):
+    decoder_layer_cls = DeepseekV2DecoderLayer
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -129,7 +131,7 @@ class DeepseekModelNextN(nn.Module):
 
         self.quant_config = quant_config
         with layer_stack():
-            self.decoder = DeepseekV2DecoderLayer(
+            self.decoder = self.decoder_layer_cls(
                 config,
                 0,
                 quant_config=quant_config,
@@ -215,10 +217,7 @@ class DeepseekModelNextN(nn.Module):
                     prev_topk_indices=index_topk_share.topk_indices,
                 )
             hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
-            if not forward_batch.forward_mode.is_idle():
-                hidden_states = residual_batch.final_norm(
-                    hidden_states, forward_batch, self.shared_head.norm
-                )
+            hidden_states = self._final_norm(hidden_states, forward_batch)
 
             index_topk_share.update(topk_indices)
             index_topk_share.publish()
@@ -226,6 +225,13 @@ class DeepseekModelNextN(nn.Module):
             exit_stack.close()
 
         return hidden_states
+
+    def _final_norm(self, hidden_states, forward_batch):
+        if forward_batch.forward_mode.is_idle():
+            return hidden_states
+        return residual_batch.final_norm(
+            hidden_states, forward_batch, self.shared_head.norm
+        )
 
     def forward_kv_only(
         self,
@@ -285,6 +291,8 @@ class DeepseekModelNextN(nn.Module):
 
 
 class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
+    model_cls = DeepseekModelNextN
+
     # The draft checkpoint reports the NextN architecture name.
     fused_shared_experts_architecture = "DeepseekV3ForCausalLMNextN"
 
@@ -327,7 +335,7 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         nextn_quant_config = self._resolve_nextn_quant_config(config, quant_config)
 
-        self.model = DeepseekModelNextN(
+        self.model = self.model_cls(
             config, nextn_quant_config, prefix=add_prefix("model", prefix)
         )
         self.lm_head = ParallelLMHead(

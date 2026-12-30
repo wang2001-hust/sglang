@@ -447,8 +447,17 @@ class FusedMoE(torch.nn.Module):
         quant_method: Optional[FusedMoEMethodBase] = None,
         uses_expert_location: bool = True,
         allow_fp8_blockwise_tail: bool = False,
+        use_fused_situ_glu: Optional[bool] = None,
     ):
         super().__init__()
+        if use_fused_situ_glu is not None:
+            if activation != "situ" or not is_gated or swiglu_limit is not None:
+                raise ValueError("SiTU-GLU requires gated situ without swiglu_limit")
+            if get_moe_a2a_backend().is_ascend_fuseep():
+                raise ValueError(
+                    "ascend_fuseep cannot configure SiTU-GLU. "
+                    "Use deepep or ascend_ops instead."
+                )
         if params_dtype is None:
             params_dtype = torch.get_default_dtype()
 
@@ -558,6 +567,7 @@ class FusedMoE(torch.nn.Module):
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=gemm1_clamp_limit,
             swiglu_limit=swiglu_limit,
+            use_fused_situ_glu=use_fused_situ_glu,
             is_gated=is_gated,
             routing_method_type=routing_method_type,
             gate_up_interleaved=gate_up_interleaved,

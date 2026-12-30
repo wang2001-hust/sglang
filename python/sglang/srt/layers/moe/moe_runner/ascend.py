@@ -14,6 +14,7 @@ from sglang.srt.hardware_backend.npu.moe.activation import (
     AllGatherActivationWrapper,
     NPUGeluAndMul,
     NPUSitu,
+    NPUSituGLU,
     NPUSituMXFP8Quant,
     NPUSwiglu,
     NPUSwigluDeepEPKernel,
@@ -187,6 +188,28 @@ class AscendRunnerCore(MoeRunnerCore):
             # for each transport: routing may quantize the input, while BF16
             # dispatcher output is quantized before gmm1 when scales are absent.
             self.activation = None
+        elif config.activation == "situ" and getattr(
+            config, "use_fused_situ_glu", None
+        ) is not None:
+            # TeleChat specifies its own fused/eager policy. Keep this ahead
+            # of SwiGLU-only quantization paths, including no-A2A W8A8.
+            inner = NPUSituGLU(
+                beta=config.gemm1_alpha if config.gemm1_alpha is not None else 4.0,
+                linear_beta=(
+                    config.gemm1_clamp_limit
+                    if config.gemm1_clamp_limit is not None
+                    else 25.0
+                ),
+                use_fused=config.use_fused_situ_glu,
+                need_quant=isinstance(
+                    kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)
+                ),
+                padded=not get_moe_a2a_backend().is_none(),
+            )
+            if config.use_tp_all_gather_activation:
+                self.activation = AllGatherActivationWrapper(inner, dim=-1)
+            else:
+                self.activation = inner
         elif (
             isinstance(kernel, (NPUW4A8MXFP4MoEMethod, NPUMXFP8MoEMethod))
             and config.swiglu_limit is not None
@@ -315,12 +338,19 @@ class AscendRunnerCore(MoeRunnerCore):
             )
 
             # --- Activation ---
-            # Grouped-row activations require dispatch metadata.
+            # Select the signature from the wrapped kernel, but invoke the
+            # wrapper itself so TP still gathers the activated rows.
+            inner = (
+                self.activation.inner
+                if isinstance(self.activation, AllGatherActivationWrapper)
+                else self.activation
+            )
             if isinstance(
-                self.activation,
+                inner,
                 (
                     NPUSwigluDeepEPKernel,
                     NPUSitu,
+                    NPUSituGLU,
                     NPUSituMXFP8Quant,
                     NPUSwigluMxfp8Quant,
                 ),

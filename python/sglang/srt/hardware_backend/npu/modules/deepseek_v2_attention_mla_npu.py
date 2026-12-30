@@ -165,7 +165,9 @@ def forward_mha_prepare_npu(
     else:
         kv_a = m.kv_a_layernorm(kv_a)
         k_pe = latent_cache[:, :, m.kv_lora_rank :]
-        if m.rotary_emb is not None:
+        if hasattr(m, "telechat_rotary"):
+            q_pe, k_pe = m.telechat_rotary(positions, q_pe, k_pe)
+        elif m.rotary_emb is not None:
             q_pe, k_pe = m.rotary_emb(positions, q_pe, k_pe)
         # this is for model kimi-vl-a3B-instruct
         get_token_to_kv_pool().set_kv_buffer(
@@ -308,7 +310,9 @@ def forward_mla_prepare_npu(
 
         q_nope_out = q_nope_out.transpose(0, 1)
 
-        if m.rotary_emb is not None:
+        if hasattr(m, "telechat_rotary"):
+            q_pe, k_pe = m.telechat_rotary(positions, q_pe, k_pe)
+        elif m.rotary_emb is not None:
             q_pe, k_pe = m.rotary_emb(positions, q_pe, k_pe)
 
         if dsa_use_prefill_cp(forward_batch):

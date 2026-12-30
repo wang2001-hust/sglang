@@ -161,6 +161,7 @@ from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
 from sglang.srt.layers.quantization.unquant import prefer_bf16_splitk_over_fused_a
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
+from sglang.srt.layers.telechat_situ import SiTUGLU
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.layer_list import make_pp_layers
@@ -305,6 +306,7 @@ class DeepseekV2MLP(nn.Module):
         allow_fused_down: Optional[bool] = None,
         *,
         parallel_group: LinearParallelGroup = "tp",
+        situ: Optional[SiTUGLU] = None,
     ) -> None:
         super().__init__()
         self.is_replicated = parallel_group == "replicated"
@@ -339,11 +341,15 @@ class DeepseekV2MLP(nn.Module):
             self.down_proj, "weight_packed"
         ):
             self.down_proj.weight = self.down_proj.weight_packed
-        if hidden_act != "silu":
-            raise ValueError(
-                f"Unsupported activation: {hidden_act}. Only silu is supported for now."
-            )
-        self.act_fn = SiluAndMul()
+        if hidden_act == "situ" and situ is not None:
+            # The existing fused down kernels hard-code SiLU.
+            self.allow_fused_down = False
+            self.swiglu_limit = None
+            self.act_fn = situ
+        elif hidden_act == "silu":
+            self.act_fn = SiluAndMul()
+        else:
+            raise ValueError(f"Unsupported MLP activation: {hidden_act}")
         self.use_fused_clamp_act_mul = _is_hip
         self._fused_clamp_fp8_checked = False
         self._fused_clamp_use_fp8 = False
@@ -747,11 +753,9 @@ class DeepseekV2MoE(nn.Module):
                 f"the number of experts {config.n_routed_experts}."
             )
 
-        if config.hidden_act != "silu":
-            raise ValueError(
-                f"Unsupported activation: {config.hidden_act}. "
-                "Only silu is supported for now."
-            )
+        situ = SiTUGLU.from_config(config)
+        if config.hidden_act != "silu" and situ is None:
+            raise ValueError(f"Unsupported MoE activation: {config.hidden_act}")
 
         self.gate = MoEGate(
             config=config,
@@ -795,6 +799,7 @@ class DeepseekV2MoE(nn.Module):
             swiglu_limit=getattr(config, "swiglu_limit", None),
             prefix=add_prefix("experts", prefix),
             uses_expert_location=uses_expert_location,
+            **(situ.moe_kwargs() if situ is not None else {}),
         )
 
         if self.is_hash and not (is_nextn and is_deepseek_v4):
@@ -817,7 +822,10 @@ class DeepseekV2MoE(nn.Module):
                 top_k=config.num_experts_per_tok,
                 layer_id=self.layer_id,
                 renormalize=config.norm_topk_prob,
-                use_grouped_topk=True,
+                use_grouped_topk=not (
+                    getattr(config, "model_type", None) == "telechat_v4"
+                    and config.n_group == 1
+                ),
                 num_expert_group=config.n_group,
                 topk_group=config.topk_group,
                 scoring_func=config.scoring_func,
@@ -898,6 +906,8 @@ class DeepseekV2MoE(nn.Module):
             and not _uses_per_rank_shared_slots
         ):
             intermediate_size = config.moe_intermediate_size * config.n_shared_experts
+            if getattr(config, "model_type", None) == "telechat_v4":
+                intermediate_size = config.moe_shared_expert_intermediate_size
             # Disable TP for shared experts for A2A/FP4 allgather paths, or when
             # explicitly requested for DSV4 checkpoints whose shared scales are
             # not divisible by the global TP size.
@@ -925,6 +935,7 @@ class DeepseekV2MoE(nn.Module):
                 swiglu_limit=getattr(config, "swiglu_limit", None),
                 prefix=add_prefix("shared_experts", prefix),
                 parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
+                situ=situ,
             )
             # Flags must be set before weight load so
             # process_weights_after_loading sees them and builds the
@@ -953,6 +964,7 @@ class DeepseekV2MoE(nn.Module):
                 )
                 and fc1_n % 128 == 0
                 and self.shared_experts.swiglu_limit is None
+                and situ is None
                 and not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
             ):
                 self.shared_experts.gate_up_proj._interleave_for_swiglu_fusion = True
@@ -1452,8 +1464,10 @@ class DeepseekV2MoE(nn.Module):
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
     ) -> Union[torch.Tensor, MoEOutput]:
-        if self.shared_experts is not None and use_intel_amx_backend(
-            self.shared_experts.gate_up_proj
+        if (
+            self.shared_experts is not None
+            and not isinstance(self.shared_experts.act_fn, SiTUGLU)
+            and use_intel_amx_backend(self.shared_experts.gate_up_proj)
         ):
             return self.forward_cpu(hidden_states)
         defer_shared = not self.experts.moe_runner_config.inplace
@@ -2834,6 +2848,7 @@ class DeepseekV2DecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=add_prefix("mlp", prefix),
                 parallel_group=mlp_parallel_group,
+                situ=SiTUGLU.from_config(config),
                 swiglu_limit=getattr(config, "swiglu_limit", None),
                 reduce_results=False,
                 allow_fused_down=False,
