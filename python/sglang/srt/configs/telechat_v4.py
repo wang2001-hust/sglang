@@ -29,6 +29,8 @@ class TeleChatV4Config(Xing4_0Config):
     use_fused_mhc: bool = False
     use_fused_mhc_head: bool = False
     telechat_fp32_rope: bool = False
+    # Opt-in single-request NPU eager comparison with MindFormers PyNative.
+    telechat_tp8_reference: bool = False
     mtp_enable_hyper_connections: bool = False
     swiglu_limit: Optional[float] = None
     telechat_hidden_act: Optional[str] = None

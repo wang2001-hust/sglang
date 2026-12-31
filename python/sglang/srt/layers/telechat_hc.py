@@ -72,7 +72,8 @@ class TeleChatHC(nn.Module):
         )
         self.cmhc = getattr(config, "enable_cmhc", False)
         self.megatron = getattr(config, "mhc_megatron_compatibility", False)
-        self.fused_precision = getattr(config, "use_fused_mhc", False)
+        self.tp8_reference = getattr(config, "telechat_tp8_reference", False)
+        self.fused_precision = getattr(config, "use_fused_mhc", False) and not self.tp8_reference
         self.clamp = _clamp_bounds(getattr(config, "hc_sinkhorn_clamp", None))
         if self.cmhc and self.clamp is not None:
             raise ValueError("hc_sinkhorn_clamp is incompatible with enable_cmhc")
@@ -142,7 +143,16 @@ class TeleChatHC(nn.Module):
                     return result
         flat = hidden_states.float()
         megatron_pre = self.megatron and not self.fused_precision
-        if megatron_pre:
+        if self.tp8_reference:
+            import torch_npu
+
+            # PyNative HyperConnectionModule normalizes the packed FP32 streams
+            # with a unit gamma before the control projection.
+            norm = torch_npu.npu_rms_norm(
+                flat, flat.new_ones(flat.shape[-1]), epsilon=self.norm_eps
+            )[0]
+            projection = F.linear(norm, self.hc_fn.float())
+        elif megatron_pre:
             rms = flat.norm(dim=-1, keepdim=True) / math.sqrt(n * self.hidden_size)
             projection = (
                 F.linear(flat, self.hc_fn.float()) * (rms + self.norm_eps).reciprocal()
@@ -264,7 +274,9 @@ class TeleChatHCHead(nn.Module):
         self.hc_fn = _weight(n, n * config.hidden_size)
         self.hc_base = _weight(n)
         self.hc_scale = _weight(1)
-        self.fused = getattr(config, "use_fused_mhc_head", False)
+        self.fused = getattr(config, "use_fused_mhc_head", False) and not getattr(
+            config, "telechat_tp8_reference", False
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.shape[0] == 0:

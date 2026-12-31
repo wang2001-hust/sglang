@@ -36,6 +36,37 @@ class TeleChatV4DecoderLayer(Xing4_0DecoderLayer):
                 config, mlapo=is_mla_preprocess_enabled()
             )
 
+        if getattr(config, "telechat_tp8_reference", False):
+            p = get_parallel()
+            if (config.telechat_tp8_reference is not True or not is_npu()
+                    or p.tp_size != 8 or p.moe_tp_size != 8 or p.attn_tp_size != 8
+                    or p.pp_group.world_size != 1 or self.self_attn.quant_config is not None
+                    or config.num_hidden_layers != 8 or config.num_hash_layers != 3
+                    or not config.enable_cmhc or not config.enable_hc_head
+                    or config.hidden_act != "situ" or config.scoring_func != "sigmoid"
+                    or config.hc_mult != 4 or self.n != 4 or kwargs.get("is_nextn", False)):
+                raise ValueError("Xing4 BF16 comparison requires 8L C-mHC, NPU TP8 EP1, no MTP")
+            self.forward = self._forward_tp8
+
+    def _forward_tp8(
+        self, positions, hidden_states, forward_batch, zero_allocator,
+        prev_topk_indices=None, input_ids_global=None,
+    ):
+        from sglang.srt.layers import telechat_tp8_attention, telechat_tp8_moe
+        from sglang.srt.layers.layer_boundary import get_attn_tp_context
+
+        # Keep the ordinary SGLang TP communication and C-mHC stage boundaries.
+        x = self.attn_boundary.prepare(hidden_states, forward_batch)
+        try:
+            x = telechat_tp8_attention.forward(self.self_attn, positions, x, forward_batch)
+        finally:
+            get_attn_tp_context().clear_attn_inputs()
+        x = self.attn_boundary.finish(x, forward_batch)
+        x = self.ffn_boundary.prepare(x, forward_batch)
+        with self.ffn_boundary.exit(forward_batch) as ffn_exit:
+            x = telechat_tp8_moe.forward(self.mlp, x, forward_batch, input_ids_global)
+        return ffn_exit.finish(x), None
+
     def _make_mhc(self, config, layer_id):
         self.attn_hc = TeleChatHC(config, layer_id)
         self.ffn_hc = TeleChatHC(config, layer_id)

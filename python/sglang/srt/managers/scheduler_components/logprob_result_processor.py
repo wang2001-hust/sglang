@@ -51,8 +51,17 @@ class SchedulerLogprobResultProcessor:
             input_token_logprobs_idx = req.origin_input_ids[req.logprob_start_len :]
 
         # Clip padded hash values from image tokens to prevent detokenization errors
+        limit = self.model_config.token_id_vocab_size - 1
+        # The last text ID is a valid logprob target for the entire Xing4 vocabulary.
+        if (
+            not uses_scoring_positions
+            and not getattr(self.model_config, "is_multimodal", False)
+            and getattr(getattr(self.model_config, "hf_config", None), "model_type", None)
+            == "telechat_v4"
+        ):
+            limit = self.model_config.token_id_vocab_size
         req.logprob.input_token_logprobs_idx = [
-            x if x < self.model_config.token_id_vocab_size - 1 else 0
+            x if x < limit else 0
             for x in input_token_logprobs_idx
         ]
 
